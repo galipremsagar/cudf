@@ -15,8 +15,10 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/filling.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/sorting.hpp>
+#include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/concepts.hpp>
@@ -369,6 +371,22 @@ TYPED_TEST(IsSortedTest, DescendingFalse)
   EXPECT_EQ(false, actual);
 }
 
+TYPED_TEST(IsSortedTest, EqualAdjacentRows)
+{
+  using T = TypeParam;
+
+  auto col1 = testdata::ascending<T>();
+  auto col2 = testdata::descending<T>();
+  // Every row is followed by a copy of itself.
+  auto const ascending  = cudf::repeat(cudf::table_view{{col1}}, 2);
+  auto const descending = cudf::repeat(cudf::table_view{{col2}}, 2);
+
+  EXPECT_TRUE(cudf::is_sorted(ascending->view(), {cudf::order::ASCENDING}, {}));
+  EXPECT_FALSE(cudf::is_sorted(ascending->view(), {cudf::order::DESCENDING}, {}));
+  EXPECT_TRUE(cudf::is_sorted(descending->view(), {cudf::order::DESCENDING}, {}));
+  EXPECT_FALSE(cudf::is_sorted(descending->view(), {cudf::order::ASCENDING}, {}));
+}
+
 TYPED_TEST(IsSortedTest, NullsAfter)
 {
   using T = TypeParam;
@@ -427,6 +445,22 @@ TYPED_TEST(IsSortedTest, NullsBeforeFalse)
   auto actual = cudf::is_sorted(in, order, null_precedence);
 
   EXPECT_EQ(false, actual);
+}
+
+TYPED_TEST(IsSortedTest, EqualAdjacentNullRows)
+{
+  using T = TypeParam;
+
+  auto col1 = testdata::nulls_before<T>();
+  auto col2 = testdata::nulls_after<T>();
+  // Every row is followed by a copy of itself.
+  auto const nulls_before = cudf::repeat(cudf::table_view{{col1}}, 2);
+  auto const nulls_after  = cudf::repeat(cudf::table_view{{col2}}, 2);
+
+  EXPECT_TRUE(cudf::is_sorted(nulls_before->view(), {}, {cudf::null_order::BEFORE}));
+  EXPECT_FALSE(cudf::is_sorted(nulls_before->view(), {}, {cudf::null_order::AFTER}));
+  EXPECT_TRUE(cudf::is_sorted(nulls_after->view(), {}, {cudf::null_order::AFTER}));
+  EXPECT_FALSE(cudf::is_sorted(nulls_after->view(), {}, {cudf::null_order::BEFORE}));
 }
 
 TYPED_TEST(IsSortedTest, OrderArgsTooFew)
