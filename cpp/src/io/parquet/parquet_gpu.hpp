@@ -916,11 +916,13 @@ void decode_page_headers_from_page_data(
  *
  * @param[in] chunks List of column chunks
  * @param[in] num_chunks Number of column chunks
+ * @param[in] fast_strings Try the validated constant-stride parser
  * @param[out] error_code Pointer to the error code for kernel failures
  * @param[in] stream CUDA stream to use
  */
 void build_string_dictionary_index(ColumnChunkDesc* chunks,
                                    int32_t num_chunks,
+                                   bool fast_strings,
                                    kernel_error::pointer error_code,
                                    cuda::stream_ref stream);
 
@@ -1164,6 +1166,7 @@ void decode_delta_length_byte_array(cudf::detail::hostdevice_span<PageInfo> page
  * @param[in] page_mask Boolean vector indicating which pages need to be processed
  * @param[in] min_row Minimum row index to read
  * @param[in] num_rows Number of rows to read starting from min_row
+ * @param[in] fast_strings Try the validated constant-stride parser
  * @param[out] error_code Error code to set if string data is corrupted
  * @param[in] stream CUDA stream to use
  */
@@ -1173,6 +1176,7 @@ void preprocess_string_offsets(cudf::detail::hostdevice_span<PageInfo> pages,
                                cudf::device_span<bool const> page_mask,
                                size_t min_row,
                                size_t num_rows,
+                               bool fast_strings,
                                kernel_error::pointer error_code,
                                cuda::stream_ref stream);
 

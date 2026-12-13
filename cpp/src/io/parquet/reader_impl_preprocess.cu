@@ -132,8 +132,11 @@ void reader_impl::build_string_dict_indices()
 
   // compute the indices
   kernel_error error_code(_stream);
-  build_string_dictionary_index(
-    pass.chunks.device_ptr(), pass.chunks.size(), error_code.data(), _stream);
+  build_string_dictionary_index(pass.chunks.device_ptr(),
+                                pass.chunks.size(),
+                                _fast_string_decode_enabled,
+                                error_code.data(),
+                                _stream);
   pass.chunks.device_to_host(_stream);
   auto const error = error_code.value_sync(_stream);
   CUDF_EXPECTS(
@@ -452,6 +455,16 @@ void reader_impl::allocate_level_decode_space()
 
 namespace {
 
+// Keep the subpass dispatch and per-page counts in lockstep. A chunk can
+// fall back from dictionary to PLAIN partway through, so inspect the OR of
+// all page masks, never just the presence of a dictionary.
+constexpr uint32_t string_offset_mask = BitOr(decode_kernel_mask::STRING,
+                                               decode_kernel_mask::STRING_NESTED,
+                                               decode_kernel_mask::STRING_LIST,
+                                               decode_kernel_mask::STRING_STREAM_SPLIT,
+                                               decode_kernel_mask::STRING_STREAM_SPLIT_NESTED,
+                                               decode_kernel_mask::STRING_STREAM_SPLIT_LIST);
+
 /**
  * @brief Functor to compute the number of string offsets needed for each page.
  *
@@ -467,20 +480,11 @@ struct compute_page_offset_count {
 
   __device__ size_t operator()(size_t page_idx) const
   {
-    // Mask for non-dictionary, non-delta string columns (same as used in decode kernel)
-    constexpr uint32_t STRINGS_MASK_NON_DELTA_NON_DICT =
-      BitOr(decode_kernel_mask::STRING,
-            decode_kernel_mask::STRING_NESTED,
-            decode_kernel_mask::STRING_LIST,
-            decode_kernel_mask::STRING_STREAM_SPLIT,
-            decode_kernel_mask::STRING_STREAM_SPLIT_NESTED,
-            decode_kernel_mask::STRING_STREAM_SPLIT_LIST);
-
     auto const& page  = pages[page_idx];
     auto const& chunk = chunks[page.chunk_idx];
 
     // Check if this page is a non-dictionary string page using kernel mask
-    if (BitAnd(page.kernel_mask, STRINGS_MASK_NON_DELTA_NON_DICT) == 0) { return 0; }
+    if (BitAnd(page.kernel_mask, string_offset_mask) == 0) { return 0; }
 
     // Fixed length byte array: Offsets are fixed, no need to preprocess
     if (chunk.physical_type == Type::FIXED_LEN_BYTE_ARRAY) { return 0; }
@@ -578,6 +582,7 @@ void reader_impl::compute_page_string_offset_indices(size_t skip_rows, size_t nu
                                     subpass_page_mask_span(),
                                     skip_rows,
                                     num_rows,
+                                    _fast_string_decode_enabled,
                                     error_code.data(),
                                     _stream);
 
@@ -932,7 +937,9 @@ void reader_impl::preprocess_subpass_pages(read_mode mode, size_t chunk_read_lim
 
   // For string columns, preprocess offsets early so we can reuse them for size computation.
   // This applies to both chunked and non-chunked reads to avoid redundant scanning.
-  if (subpass.kernel_mask & STRINGS_MASK) {
+  // Dictionary and delta pages have no PLAIN string offsets. When no page
+  // uses them, avoid the transform, scan, host reduction and empty launch.
+  if (subpass.kernel_mask & (_fast_string_decode_enabled ? string_offset_mask : STRINGS_MASK)) {
     // For plain-encoded strings, preprocess offsets early so we can reuse them.
     // Allocate for the full subpass range (will be extra memory for boundary pages in chunked
     // reads). The compute_page_string_offset_indices function will filter to only plain-encoded

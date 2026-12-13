@@ -611,6 +611,11 @@ class reader_impl {
   // `hybrid_scan_reader_impl` reaches this class through the default constructor.
   bool _level_prepass_enabled{
     cudf::detail::get_bool_env_or("LIBCUDF_PARQUET_LEVEL_PREPASS", false)};
+
+  // Keep the decision consistent across dictionary construction, all
+  // subpasses and bounded reads, including the default-constructed reader.
+  bool _fast_string_decode_enabled{
+    cudf::detail::get_bool_env_or("LIBCUDF_PARQUET_FAST_STRING_DECODE", false)};
 };
 
 }  // namespace cudf::io::parquet::detail

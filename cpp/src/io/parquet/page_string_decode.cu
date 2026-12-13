@@ -7,6 +7,7 @@
 #include "error.hpp"
 #include "page_decode.cuh"
 #include "page_state_composed.cuh"
+#include "page_string_parse.cuh"
 #include "page_string_utils.cuh"
 
 #include <cudf/detail/algorithms/reduce.cuh>
@@ -1292,7 +1293,7 @@ inline __device__ void read_string_offsets_sequential(auto* s,
  * @param num_rows Number of rows to read starting from min_row
  * @param error_code Error code to set if string data is corrupted
  */
-template <int decode_block_size, size_t prefetch_size>
+template <int decode_block_size, size_t prefetch_size, bool fast_strings>
 CUDF_KERNEL void preprocess_string_offsets_kernel(
   PageInfo* pages,
   device_span<ColumnChunkDesc const> chunks,
@@ -1347,21 +1348,35 @@ CUDF_KERNEL void preprocess_string_offsets_kernel(
   uint32_t* const str_offsets =
     chunk.column_string_offset_base + page_string_offset_indices[page_idx];
 
-  // If the average string length is small, all of the threads in the warp can iteratively prefetch
-  // blocks of data containing many string lengths into shared memory.
-  // However, if the average string length is large, we'll spend too much time copying raw string
-  // data we don't need: have a single thread read the string lengths sequentially.
-  constexpr int max_avg_string_length_for_buffer = prefetch_size / 16;  // for 1024 buffer, is 64
+  // The length prefixes are parsed by the warp-parallel parser of page_string_parse.cuh
+  // (shared-memory windows, speculative parallel parse with verification, sequential fallback)
+  // instead of one thread walking them from a small prefetch buffer. Pages whose average string
+  // is longer than string_parse::max_avg_len_for_parallel bytes use the sequential window parse.
+  // The offsets, the +1 "next string" entry, the early end at the end of the page and the
+  // STRING_DATA_OVERRUN error on an invalid length are those of read_string_offsets_buffered /
+  // read_string_offsets_sequential above.
+  static_assert(decode_block_size == cudf::detail::warp_size,
+                "preprocess_string_offsets_kernel runs one warp per page");
+  namespace sp = string_parse;
+  __shared__ __align__(16) uint8_t window_g[2][sp::window_bytes + sp::window_pad];
+  __shared__ int starts[cudf::detail::warp_size];
+  auto const warp = cg::tiled_partition<cudf::detail::warp_size>(cg::this_thread_block());
   auto const avg_string_length = s->stream.dict_size / pp->num_input_values - sizeof(int32_t);
-
-  if (avg_string_length > max_avg_string_length_for_buffer) {
-    // Use sequential processing for large average string lengths
-    read_string_offsets_sequential<decode_block_size>(
-      s, num_values_to_process, str_offsets, error_code);
-  } else {
-    // Use buffered processing for typical string lengths
-    read_string_offsets_buffered<decode_block_size, prefetch_size>(
-      s, num_values_to_process, str_offsets, error_code);
+  bool const parallel = avg_string_length <= static_cast<size_t>(sp::max_avg_len_for_parallel);
+  int const overrun   = sp::read_string_offsets_windows(warp,
+                                                      s->stream.data_start,
+                                                      static_cast<int>(s->stream.dict_size),
+                                                      static_cast<int>(num_values_to_process),
+                                                      str_offsets,
+                                                      parallel,
+                                                      window_g,
+                                                      starts,
+                                                      fast_strings);
+  if (overrun) {
+    cg::invoke_one(warp, [&]() {
+      set_error(static_cast<kernel_error::value_type>(decode_error::STRING_DATA_OVERRUN),
+                error_code);
+    });
   }
 }
 
@@ -1376,6 +1391,7 @@ CUDF_KERNEL void preprocess_string_offsets_kernel(
  * @param page_mask Boolean vector indicating which pages need to be processed
  * @param min_row Minimum row index to read
  * @param num_rows Number of rows to read starting from min_row
+ * @param fast_strings Try the validated constant-stride parser
  * @param error_code Error code to set if string data is corrupted
  * @param stream CUDA stream to use
  */
@@ -1385,6 +1401,7 @@ void preprocess_string_offsets(cudf::detail::hostdevice_span<PageInfo> pages,
                                cudf::device_span<bool const> page_mask,
                                size_t min_row,
                                size_t num_rows,
+                               bool fast_strings,
                                kernel_error::pointer error_code,
                                cuda::stream_ref stream)
 {
@@ -1396,14 +1413,25 @@ void preprocess_string_offsets(cudf::detail::hostdevice_span<PageInfo> pages,
   dim3 dim_block(preprocess_block_size, 1);
   dim3 dim_grid(pages.size(), 1);  // 1 threadblock per page
 
-  preprocess_string_offsets_kernel<preprocess_block_size, prefetch_size>
-    <<<dim_grid, dim_block, 0, stream.get()>>>(pages.device_ptr(),
-                                               chunks,
-                                               page_string_offset_indices,
-                                               page_mask,
-                                               min_row,
-                                               num_rows,
-                                               error_code);
+  if (fast_strings) {
+    preprocess_string_offsets_kernel<preprocess_block_size, prefetch_size, true>
+      <<<dim_grid, dim_block, 0, stream.get()>>>(pages.device_ptr(),
+                                                 chunks,
+                                                 page_string_offset_indices,
+                                                 page_mask,
+                                                 min_row,
+                                                 num_rows,
+                                                 error_code);
+  } else {
+    preprocess_string_offsets_kernel<preprocess_block_size, prefetch_size, false>
+      <<<dim_grid, dim_block, 0, stream.get()>>>(pages.device_ptr(),
+                                                 chunks,
+                                                 page_string_offset_indices,
+                                                 page_mask,
+                                                 min_row,
+                                                 num_rows,
+                                                 error_code);
+  }
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 

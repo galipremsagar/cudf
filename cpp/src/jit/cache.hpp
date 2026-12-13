@@ -10,6 +10,10 @@
 
 #include <rtcx/rtcx.hpp>
 
+#include <array>
+#include <cstdint>
+#include <memory>
+
 namespace CUDF_EXPORT cudf {
 
 struct [[nodiscard]] jit_bundle_t {
@@ -47,7 +51,30 @@ struct [[nodiscard]] kernel {
   rtcx::kernel_occupancy_config max_occupancy_config(size_t dynamic_shared_memory_bytes,
                                                      int32_t block_size_limit) const
   {
-    return _kernel.max_occupancy_config(dynamic_shared_memory_bytes, block_size_limit);
+    // The answer depends on the compiled kernel and the two arguments only, while the driver
+    // query behind it takes the CUDA driver's lock exclusively: threads that launch JIT kernels
+    // at the same time queue on it. Each thread asks once per kernel. A slot holds a weak
+    // reference to the library, so its control block cannot be reused for another library while
+    // the slot refers to it, and the owner comparison needs no reference count update.
+    struct slot_t {
+      std::weak_ptr<rtcx::library_t> library;
+      size_t dynamic_shared_memory_bytes{0};
+      int32_t block_size_limit{0};
+      rtcx::kernel_occupancy_config config{};
+    };
+    thread_local std::array<slot_t, 16> slots{};
+    auto& slot = slots[(reinterpret_cast<std::uintptr_t>(_library.get()) >> 6) % slots.size()];
+    if (_library != nullptr && slot.dynamic_shared_memory_bytes == dynamic_shared_memory_bytes &&
+        slot.block_size_limit == block_size_limit && !slot.library.owner_before(_library) &&
+        !_library.owner_before(slot.library)) {
+      return slot.config;
+    }
+    auto const config =
+      _kernel.max_occupancy_config(dynamic_shared_memory_bytes, block_size_limit);
+    if (_library != nullptr) {
+      slot = slot_t{_library, dynamic_shared_memory_bytes, block_size_limit, config};
+    }
+    return config;
   }
 
   void launch(rtcx::cuda_dim3 grid_dim,

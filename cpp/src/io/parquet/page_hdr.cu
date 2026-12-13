@@ -6,6 +6,7 @@
 #include "cuda/std/__utility/cmp.h"
 #include "error.hpp"
 #include "io/utilities/block_utils.cuh"
+#include "page_string_parse.cuh"
 #include "parquet_gpu.hpp"
 
 #include <cudf/detail/utilities/cuda.cuh>
@@ -29,7 +30,7 @@ namespace {
 
 auto constexpr decode_page_headers_block_size     = 4 * cudf::detail::warp_size;
 auto constexpr count_page_headers_block_size      = 4 * cudf::detail::warp_size;
-auto constexpr build_string_dict_index_block_size = 4 * cudf::detail::warp_size;
+auto constexpr build_string_dict_index_block_size = cudf::detail::warp_size;  // one warp per chunk
 
 namespace cg = cooperative_groups;
 
@@ -858,6 +859,9 @@ struct decode_from_page_data_fn {
   }
 };
 
+static_assert(build_string_dict_index_block_size == cudf::detail::warp_size,
+              "build_string_dictionary_index_kernel runs one warp (= one chunk) per block");
+
 /**
  * @brief Kernel for building dictionary index for the specified column chunks
  *
@@ -866,69 +870,67 @@ struct decode_from_page_data_fn {
  * data). The index is a 32-bit integer which contains the offset of each string
  * relative to the beginning of the dictionary page data.
  *
+ * One warp per chunk. BYTE_ARRAY dictionaries are parsed by the warp-parallel parser of
+ * page_string_parse.cuh (shared-memory windows, speculative parallel parse with verification,
+ * sequential fallback), which keeps the outputs of the former single-thread loop, including its
+ * handling of invalid and truncated entries. Dictionaries whose average entry is longer than
+ * string_parse::max_avg_len_for_parallel bytes use the sequential window parse.
+ *
  * @param[in] chunks List of column chunks
  * @param[in] num_chunks Number of column chunks
  */
+template <bool fast_strings>
 CUDF_KERNEL void __launch_bounds__(build_string_dict_index_block_size)
   build_string_dictionary_index_kernel(ColumnChunkDesc* chunks,
                                        int32_t num_chunks,
                                        kernel_error::pointer error_code)
 {
-  auto constexpr num_warps_per_block = build_string_dict_index_block_size / cudf::detail::warp_size;
-  __shared__ ColumnChunkDesc chunk_g[num_warps_per_block];
+  namespace sp = string_parse;
+  __shared__ ColumnChunkDesc chunk_g;
+  __shared__ __align__(16) uint8_t window_g[2][sp::window_bytes + sp::window_pad];
+  __shared__ int starts[cudf::detail::warp_size];
 
-  auto const block   = cg::this_thread_block();
-  auto const warp    = cg::tiled_partition<cudf::detail::warp_size>(block);
-  auto const warp_id = warp.meta_group_rank();
-  int const chunk    = (cg::this_grid().block_rank() * num_warps_per_block) + warp_id;
+  auto const block = cg::this_thread_block();
+  auto const warp  = cg::tiled_partition<cudf::detail::warp_size>(block);
+  int const chunk  = cg::this_grid().block_rank();
 
   if (chunk >= num_chunks) { return; }
 
-  ColumnChunkDesc* const ck = &chunk_g[warp_id];
+  ColumnChunkDesc* const ck = &chunk_g;
   cg::invoke_one(warp, [&] { *ck = chunks[chunk]; });
   warp.sync();
 
-  cg::invoke_one(warp, [&] {
-    if (ck->num_dict_pages > 0 && ck->str_dict_index) {
-      // Data type to describe a string
-      string_index_pair* dict_index = ck->str_dict_index;
-      uint8_t const* dict           = ck->dict_page->page_data;
-      int const dict_size           = ck->dict_page->uncompressed_page_size;
-      int32_t const num_entries     = ck->dict_page->num_input_values;
-      if (num_entries < 0 or dict_size < 0) {
-        set_error(static_cast<kernel_error::value_type>(decode_error::INVALID_DICT_WIDTH),
-                  error_code);
-        return;
-      }
-      int pos = 0, cur = 0;
-      for (int i = 0; i < num_entries; i++) {
-        int len = 0;
-        if (ck->physical_type == Type::FIXED_LEN_BYTE_ARRAY) {
-          if (cur + ck->type_length <= dict_size) {
-            len = ck->type_length;
-            pos = cur;
-            cur += len;
-          } else {
-            cur = dict_size;
-          }
-        } else {
-          if (cur + 4 <= dict_size) {
-            len =
-              dict[cur + 0] | (dict[cur + 1] << 8) | (dict[cur + 2] << 16) | (dict[cur + 3] << 24);
-            if (len >= 0 && cur + 4 + len <= dict_size) {
-              pos = cur + 4;
-              cur = pos + len;
-            } else {
-              cur = dict_size;
-            }
-          }
-        }
-        // TODO: Could store 8 entries in shared mem, then do a single warp-wide store
-        dict_index[i].first  = reinterpret_cast<char const*>(dict + pos);
-        dict_index[i].second = len;
-      }
-    }
-  });
+  if (!(ck->num_dict_pages > 0 && ck->str_dict_index)) { return; }
+
+  // Data type to describe a string
+  string_index_pair* dict_index = ck->str_dict_index;
+  uint8_t const* dict           = ck->dict_page->page_data;
+  int const dict_size           = ck->dict_page->uncompressed_page_size;
+  int32_t const num_entries     = ck->dict_page->num_input_values;
+  if (num_entries < 0 or dict_size < 0) {
+    cg::invoke_one(warp, [&] {
+      set_error(static_cast<kernel_error::value_type>(decode_error::INVALID_DICT_WIDTH),
+                error_code);
+    });
+    return;
+  }
+
+  if (ck->physical_type == Type::FIXED_LEN_BYTE_ARRAY) {
+    sp::build_flba_dict_index(warp, dict, dict_size, num_entries, ck->type_length, dict_index);
+    return;
+  }
+
+  int const avg_len =
+    num_entries > 0 ? dict_size / num_entries - static_cast<int>(sizeof(int32_t)) : 0;
+  sp::build_dict_index_windows(warp,
+                               dict,
+                               dict_size,
+                               num_entries,
+                               dict_index,
+                               avg_len <= sp::max_avg_len_for_parallel,
+                               window_g,
+                               starts,
+                               fast_strings);
 }
 
 }  // namespace
@@ -999,6 +1001,7 @@ void decode_page_headers_from_page_data(
 
 void build_string_dictionary_index(ColumnChunkDesc* chunks,
                                    int32_t num_chunks,
+                                   bool fast_strings,
                                    kernel_error::pointer error_code,
                                    cuda::stream_ref stream)
 {
@@ -1011,8 +1014,13 @@ void build_string_dictionary_index(ColumnChunkDesc* chunks,
   dim3 dim_block(build_string_dict_index_block_size, 1);
   dim3 dim_grid(num_blocks, 1);
 
-  build_string_dictionary_index_kernel<<<dim_grid, dim_block, 0, stream.get()>>>(
-    chunks, num_chunks, error_code);
+  if (fast_strings) {
+    build_string_dictionary_index_kernel<true><<<dim_grid, dim_block, 0, stream.get()>>>(
+      chunks, num_chunks, error_code);
+  } else {
+    build_string_dictionary_index_kernel<false><<<dim_grid, dim_block, 0, stream.get()>>>(
+      chunks, num_chunks, error_code);
+  }
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 

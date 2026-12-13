@@ -1288,8 +1288,12 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
         decode_dict_indices_as_int32<decode_block_size_t, has_lists_t, copy_mode_t>(
           s, sb, valid_count, next_valid_count, t);
       } else if constexpr (has_strings_t) {
-        uint32_t* const str_offsets =
-          s->setup.col.column_string_offset_base + page_string_offset_indices[page_idx];
+        // The dictionary specialization gets strings directly from the
+        // dictionary. Its subpass may have no offset array at all.
+        uint32_t* str_offsets = nullptr;
+        if constexpr (!has_dict_t) {
+          str_offsets = s->setup.col.column_string_offset_base + page_string_offset_indices[page_idx];
+        }
         string_output_offset =
           decode_strings<decode_block_size_t, has_dict_t, has_lists_t, split_decode_t, copy_mode_t>(
             s, sb, valid_count, next_valid_count, t, str_offsets, string_output_offset);
